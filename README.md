@@ -89,7 +89,7 @@ P_liq,i    = (MM_rest − Eq_rest + q·e) / (q − |q|·mmr)      liquidation pr
 P_bk,i     = e − Eq_rest / q                          bankruptcy price: equity = 0
 ```
 
-- **Vectorized**: per-position metrics are aggregated per account with `np.bincount`, no Python loops. **100,000 accounts / 250,000 positions in ~115 ms** on a single core.
+- **Vectorized**: per-position metrics are aggregated per account with `np.bincount`, no Python loops. **100,000 accounts / 300,000 positions in ~70 ms** on a single laptop core (synthetic data, see `test_performance_vectorized`).
 - **Fail-safe**: an account with any unknown or stale price is not evaluated (`missing_prices`), so nothing is ever liquidated on an old mark.
 - **One formula everywhere**: the engine, the order gateway, the ADL and the dashboard all call `compute_margins`.
 
