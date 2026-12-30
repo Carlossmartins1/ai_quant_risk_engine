@@ -242,6 +242,36 @@ def test_gateway_pre_trade_controls(clean_db):
 
 
 @pytest.mark.integration
+def test_live_routing_happens_only_after_pre_trade_controls(clean_db):
+    """En modo live una orden que incumple el margen inicial no debe llegar nunca al exchange."""
+    market = _market()
+    gw = OrderGateway(clean_db, market.store, client_resolver=lambda acc: pytest.fail("no debe enrutarse"))
+    uid = seed_account(clean_db, "a", "ARBITRAGEUR_NEUTRAL", 1_000.0)
+    (f,) = gw.execute(uid, [OrderIntent("BTC", 1.0, 95_000, False)], leverage=20)    # IM 4 750 > 1 000
+    assert f.status == "REJECTED" and "margen inicial" in f.reason
+
+
+def test_live_order_not_resent_when_transaction_retries():
+    from types import SimpleNamespace
+
+    from exchange_connector.hyperliquid_client import OrderStatus
+
+    sent = []
+
+    class FakeClient:
+        def place_market_order(self, *args, cloid=None, **kwargs):
+            sent.append(cloid)
+            return SimpleNamespace(status=OrderStatus.FILLED, avg_fill_price=95_100.0)
+
+    gw = OrderGateway(None, None, client_resolver=lambda acc: FakeClient())  # type: ignore[arg-type]
+    routed: dict = {}
+    intent = OrderIntent("BTC", 0.1, 95_000, False)
+    for _ in range(3):                                         # el mismo cloid en cada intento de la transacción
+        assert gw._route_live({"user_id": 1}, intent, 0.1, 95_000.0, "0xabc", routed) == 95_100.0
+    assert sent == ["0xabc"]
+
+
+@pytest.mark.integration
 def test_live_routing_blocked_for_manipulator(clean_db):
     market = _market()
     gw = OrderGateway(clean_db, market.store, client_resolver=lambda acc: pytest.fail("no debe enrutarse"))

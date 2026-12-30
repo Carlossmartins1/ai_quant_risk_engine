@@ -25,8 +25,12 @@ Ejecución::
 Un solo worker: la serie precio simulado vs. real se acumula en memoria del proceso (``MarketTape``).
 
 Seguridad: si ``DASHBOARD_ADMIN_PASSWORD`` está definida, cada comando se valida en el servidor contra
-la contraseña de operador (comparación en tiempo constante). Sin ella, los controles quedan abiertos
-(solo desarrollo). Las lecturas son de solo lectura y sin locks: no interfieren con el motor.
+la contraseña de operador (comparación en tiempo constante) y solo al enviarlo: la interfaz no revela si
+una contraseña es correcta. Tras 5 fallos en 5 minutos el cliente queda bloqueado 5 minutos. Un valor
+de plantilla (``change_me``, ``<SSM:...>``) nunca vale como contraseña. Sin ella, los controles quedan
+abiertos (solo desarrollo). Solo se atienden peticiones con una cabecera ``Host`` de
+``DASHBOARD_ALLOWED_HOSTS`` (por defecto localhost), contra DNS rebinding. Las lecturas son de solo
+lectura y sin locks: no interfieren con el motor.
 """
 
 from __future__ import annotations
@@ -36,14 +40,17 @@ import os
 import pathlib
 import sys
 import threading
+import time
+from collections import deque
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Callable
 
 import dash_bootstrap_components as dbc
 import pandas as pd
 import structlog
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 from dash.exceptions import PreventUpdate
+from flask import request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:  # `python dashboard/app.py` desde la raíz del repo
@@ -105,15 +112,68 @@ class RepositoryProvider:
 # =============================================================================
 # Autorización de operador
 # =============================================================================
+PLACEHOLDER_PASSWORDS = ("change_me", "changeme")  # mismos valores que rechaza entrypoint.sh
+
+
 def operator_password() -> str:
     return os.getenv("DASHBOARD_ADMIN_PASSWORD") or ""
+
+
+def password_is_placeholder() -> bool:
+    expected = operator_password()
+    return expected.lower() in PLACEHOLDER_PASSWORDS or expected.startswith("<SSM:")
 
 
 def is_authorized(supplied: str | None) -> bool:
     expected = operator_password()
     if not expected:
         return True
+    if password_is_placeholder():  # el valor de .env.example es público: nunca autoriza
+        return False
     return bool(supplied) and hmac.compare_digest(supplied.encode(), expected.encode())
+
+
+class AttemptLimiter:
+    """Bloquea a un cliente ``lockout_s`` segundos tras ``max_failures`` contraseñas incorrectas en ``window_s``."""
+
+    def __init__(self, max_failures: int = 5, window_s: float = 300.0, lockout_s: float = 300.0,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.max_failures, self.window_s, self.lockout_s, self._clock = max_failures, window_s, lockout_s, clock
+        self._failures: dict[str, deque[float]] = {}
+        self._locked_until: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def locked(self, client: str) -> bool:
+        with self._lock:
+            return self._locked_until.get(client, 0.0) > self._clock()
+
+    def failure(self, client: str) -> None:
+        with self._lock:
+            now = self._clock()
+            fails = self._failures.setdefault(client, deque())
+            fails.append(now)
+            while fails and fails[0] <= now - self.window_s:
+                fails.popleft()
+            if len(fails) >= self.max_failures:
+                self._locked_until[client] = now + self.lockout_s
+                fails.clear()
+
+    def success(self, client: str) -> None:
+        with self._lock:
+            self._failures.pop(client, None)
+
+
+def allowed_hosts() -> frozenset[str]:
+    raw = os.getenv("DASHBOARD_ALLOWED_HOSTS") or "localhost,127.0.0.1,::1"
+    return frozenset(h.strip().lower() for h in raw.split(",") if h.strip())
+
+
+def host_name(host: str) -> str:
+    """Nombre de la cabecera ``Host`` sin puerto (``[::1]:8501`` -> ``::1``)."""
+    host = host.strip().lower()
+    if host.startswith("["):
+        return host[1:host.find("]")] if "]" in host else host
+    return host.split(":", 1)[0]
 
 
 def operator_name() -> str:
@@ -170,19 +230,26 @@ class ControlsView:
 
 def controls_view(repo: DashboardRepository, password: str | None) -> ControlsView:
     state = repo.control_state()
-    authorized = is_authorized(password)
+    # Los botones dependen de que haya contraseña escrita, no de que sea correcta: este callback se
+    # dispara en cada pulsación y no debe servir para probar contraseñas (se validan en dispatch_command)
     if not operator_password():
+        can_submit = True
         hint = "⚠ Controles sin autenticación: define DASHBOARD_ADMIN_PASSWORD en producción."
-    elif authorized:
-        hint = f"Operador autenticado ({operator_name()})."
+    elif password_is_placeholder():
+        can_submit = False
+        hint = "⚠ DASHBOARD_ADMIN_PASSWORD tiene el valor de ejemplo: cámbiala para habilitar los controles."
+    elif password:
+        can_submit = True
+        hint = "La contraseña de operador se comprueba al enviar el comando."
     else:
+        can_submit = False
         hint = "Introduce la contraseña de operador para habilitar los controles."
     mode = state.current_mode
     return ControlsView(
         status=ui.orchestrator_status(state),
-        normal_disabled=not authorized or mode == "NORMAL",
-        black_swan_disabled=not authorized or mode == "BLACK_SWAN",
-        reset_disabled=not authorized,
+        normal_disabled=not can_submit or mode == "NORMAL",
+        black_swan_disabled=not can_submit or mode == "BLACK_SWAN",
+        reset_disabled=not can_submit,
         auth_hint=hint,
         commands=ui.records(_command_status(repo.recent_commands()), ui.COMMAND_COLUMNS),
         password_required=bool(operator_password()),
@@ -202,13 +269,21 @@ def _command_status(cmds: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def dispatch_command(repo: DashboardRepository, trigger: str, password: str | None) -> tuple[str, str]:
+def dispatch_command(repo: DashboardRepository, trigger: str, password: str | None, *,
+                     client: str = "local", limiter: AttemptLimiter | None = None) -> tuple[str, str]:
     """Encola el comando del botón confirmado. Devuelve ``(mensaje, color)`` para el aviso."""
     if trigger not in COMMANDS:
         raise ValueError(f"Disparador desconocido: {trigger}")
+    if limiter is not None and limiter.locked(client):  # bloqueado: ni siquiera se compara la contraseña
+        log.warning("dashboard.command_locked", trigger=trigger, client=client)
+        return "Demasiados intentos fallidos: espera unos minutos y vuelve a probar.", "danger"
     if not is_authorized(password):
-        log.warning("dashboard.command_rejected", trigger=trigger)
+        if limiter is not None:
+            limiter.failure(client)
+        log.warning("dashboard.command_rejected", trigger=trigger, client=client)
         return "Credencial de operador incorrecta: comando rechazado.", "danger"
+    if limiter is not None:
+        limiter.success(client)
     command, label = COMMANDS[trigger]
     cid = repo.request(command, operator_name())
     return f"Comando #{cid} encolado: {label}.", "success"
@@ -331,7 +406,7 @@ def _confirm_button(trigger: str, button_id: str, label: str, color: str, messag
 
 
 def sidebar(password_required: bool) -> html.Div:
-    # Sin debounce: los botones se habilitan en cuanto la contraseña es correcta (sin pulsar Enter).
+    # Sin debounce: los botones se habilitan en cuanto hay contraseña escrita; se valida al enviar.
     # La visibilidad se recalcula en cada refresco (refresh_controls), no solo al construir el layout.
     auth = [dbc.Input(id="operator-pwd", type="password", placeholder="Contraseña de operador", className="mb-2",
                       style={} if password_required else {"display": "none"})]
@@ -458,6 +533,16 @@ def create_app(repo: DashboardRepository | None = None, *, refresh_ms: int | Non
                external_stylesheets=[dbc.themes.CYBORG, FONTS], assets_folder=str(ROOT / "dashboard" / "assets"))
     app.layout = build_layout(app, refresh_ms)
     logo = app.get_asset_url("hyperliquid.svg")
+    limiter = AttemptLimiter()
+    hosts = allowed_hosts()
+
+    @app.server.before_request
+    def reject_foreign_host() -> tuple[str, int] | None:
+        # DNS rebinding: una web maliciosa que resuelve su dominio a 127.0.0.1 llega con su propio Host
+        if host_name(request.host or "") not in hosts:
+            log.warning("dashboard.host_rejected", host=(request.host or "")[:100])
+            return "host no permitido", 400
+        return None
 
     @app.server.get("/healthz")
     def healthz() -> tuple[str, int]:
@@ -507,7 +592,8 @@ def create_app(repo: DashboardRepository | None = None, *, refresh_ms: int | Non
     def send_command(_normal: int | None, _bs: int | None, _reset: int | None, password: str | None):
         if ctx.triggered_id not in COMMANDS:
             raise PreventUpdate
-        msg, color = dispatch_command(provider.get(), ctx.triggered_id, password)
+        msg, color = dispatch_command(provider.get(), ctx.triggered_id, password,
+                                      client=request.remote_addr or "unknown", limiter=limiter)
         return msg, color, True
 
     @app.callback(*[Output(f"panel-{k}", "style") for k in TABS], Input("tabs", "active_tab"))

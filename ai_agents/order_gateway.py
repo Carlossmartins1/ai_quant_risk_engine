@@ -27,6 +27,9 @@ autoritativo, los guardarraíles del agente solo una primera capa.
 
 Modo live opcional: con ``client_resolver`` las órdenes de Whale y Arbitrageur se envían a
 Hyperliquid Testnet (reduce-only cuando procede) y se registran al precio real de ejecución.
+Los controles pre-trade se evalúan con el precio de referencia ANTES de enviar la orden: una orden
+que los incumple nunca llega al exchange. Cada intención lleva un ``cloid`` fijo para toda la llamada,
+así que un reintento de la transacción reutiliza el resultado en lugar de reenviar la orden.
 El perfil ``MARKET_MANIPULATOR`` está bloqueado por código para cualquier enrutamiento externo.
 """
 
@@ -35,7 +38,7 @@ from __future__ import annotations
 import hashlib
 import math
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
@@ -96,6 +99,21 @@ class _Pos:
     mmr: float
 
 
+@dataclass(frozen=True, slots=True)
+class _Plan:
+    """Resultado de aplicar una ejecución a ``px`` sobre la posición actual, antes de escribir nada."""
+    pos: _Pos
+    new_q: float
+    new_entry: float
+    new_lev: float
+    flat_after: bool
+    same_side: bool
+    realized: float
+    fee: float
+    new_collateral: float
+    violation: str | None                         # motivo de rechazo de los controles pre-trade
+
+
 class OrderGateway:
     def __init__(
         self,
@@ -121,8 +139,14 @@ class OrderGateway:
         """Ejecuta las intenciones en una transacción. ``price_overrides`` fija el precio (flujo ya cruzado)."""
         if not intents:
             return ()
+        # Fuera del reintento: un rollback transitorio vuelve a ejecutar _execute_tx con los mismos cloids,
+        # y ``routed`` devuelve lo ya enviado al exchange en vez de mandar una orden nueva
+        cloids = ["0x" + hashlib.blake2b(f"{user_id}:{uuid.uuid4()}".encode(), digest_size=16).hexdigest()
+                  for _ in intents]
+        routed: dict[str, float | None] = {}
         try:
-            return retry_on_transient(max_attempts=3)(self._execute_tx)(user_id, intents, leverage, price_overrides or {})
+            return retry_on_transient(max_attempts=3)(self._execute_tx)(user_id, intents, leverage,
+                                                                        price_overrides or {}, cloids, routed)
         except LockAcquisitionError:
             return tuple(Fill(i.symbol, i.delta_quantity, 0.0, None, 0.0, 0.0, math.nan, "REJECTED", "LOCKED")
                          for i in intents)
@@ -152,7 +176,8 @@ class OrderGateway:
 
     # ------------------------------------------------------------------ núcleo
     def _execute_tx(self, user_id: int, intents: Sequence[OrderIntent], leverage: float,
-                    overrides: Mapping[str, float]) -> tuple[Fill, ...]:
+                    overrides: Mapping[str, float], cloids: Sequence[str],
+                    routed: dict[str, float | None]) -> tuple[Fill, ...]:
         cfg = self.config
         with self.db.transaction(lock_timeout_ms=cfg.lock_timeout_ms) as cur:
             account = lock_account(cur, user_id)
@@ -168,9 +193,9 @@ class OrderGateway:
             is_manipulator = str(account["agent_profile"]) == AgentProfile.MARKET_MANIPULATOR.value
             fills: list[Fill] = []
 
-            for intent in intents:
+            for intent, cloid in zip(intents, cloids):
                 fill, collateral = self._apply(cur, account, user_id, intent, book, collateral, leverage,
-                                               overrides.get(intent.symbol), is_manipulator)
+                                               overrides.get(intent.symbol), is_manipulator, cloid, routed)
                 fills.append(fill)
 
             cur.execute("UPDATE users_collateral SET deposited_collateral = %s WHERE user_id = %s",
@@ -206,8 +231,7 @@ class OrderGateway:
 
     def _apply(self, cur: Any, account: Mapping[str, Any], user_id: int, intent: OrderIntent,
                book: dict[str, _Pos], collateral: float, leverage: float, override: float | None,
-               is_manipulator: bool) -> tuple[Fill, float]:
-        cfg = self.config
+               is_manipulator: bool, cloid: str, routed: dict[str, float | None]) -> tuple[Fill, float]:
         sym = intent.symbol
         reject = lambda reason: (Fill(sym, intent.delta_quantity, 0.0, None, 0.0, 0.0,  # noqa: E731
                                       book[sym].quantity if sym in book else 0.0, "REJECTED", reason), collateral)
@@ -217,15 +241,62 @@ class OrderGateway:
             return reject(partial_reason or "sin precio")
         dq = math.copysign(size, intent.delta_quantity)
 
-        # Modo live (nunca para el manipulador)
-        if self.client_resolver is not None and override is None:
-            if is_manipulator:
-                return reject("enrutamiento externo prohibido para MARKET_MANIPULATOR")
-            px_live = self._route_live(account, intent, dq, px)
+        live = self.client_resolver is not None and override is None
+        if live and is_manipulator:                               # modo live: nunca para el manipulador
+            return reject("enrutamiento externo prohibido para MARKET_MANIPULATOR")
+
+        # Controles pre-trade con el precio de referencia, ANTES de enviar nada al exchange
+        plan = self._plan(account, book, sym, dq, px, collateral, leverage)
+        if plan.violation is not None:
+            return reject(plan.violation)
+
+        if live:
+            px_live = self._route_live(account, intent, dq, px, cloid, routed)
             if px_live is None:
                 return reject("rechazada por el exchange")
             px = px_live
+            # La orden ya está en el exchange: el ledger la registra siempre al precio real para no desalinearse.
+            # Si el slippage la ha sacado de límites solo cabe avisar; el liquidador vigila la cuenta.
+            plan = self._plan(account, book, sym, dq, px, collateral, leverage)
+            if plan.violation is not None:
+                log.error("gateway.live_fill_outside_limits", user_id=user_id, symbol=sym, price=round(px, 2),
+                          reason=plan.violation)
+            if plan.new_collateral < 0:                           # chk_collateral_non_negative de la BD
+                plan = replace(plan, new_collateral=0.0)
 
+        pos, new_q, new_entry, new_lev = plan.pos, plan.new_q, plan.new_entry, plan.new_lev
+        flat_after, same_side = plan.flat_after, plan.same_side
+        snap = self.store.get(sym)
+        mark = snap.mark_price if snap is not None and snap.mark_price else px
+        if flat_after:                                            # cierre total
+            self._close(cur, pos, mark)
+            book.pop(sym, None)
+        elif same_side:                                           # aumento o reducción
+            cur.execute(
+                """UPDATE open_positions SET quantity = %s, entry_price = %s, last_mark_price = %s
+                    WHERE position_id = %s""",
+                (_d(new_q), _d(new_entry), _d(mark), pos.position_id),
+            )
+            book[sym] = _Pos(pos.position_id, new_q, new_entry, new_lev, pos.mmr)
+        else:                                                     # apertura o giro
+            if pos.quantity != 0:
+                self._close(cur, pos, mark)
+            cur.execute(
+                """INSERT INTO open_positions (user_id, symbol, quantity, entry_price, leverage,
+                                               maintenance_margin_rate, last_mark_price)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING position_id""",
+                (user_id, sym, _d(new_q), _d(new_entry), _d(new_lev), _d(pos.mmr), _d(mark)),
+            )
+            book[sym] = _Pos(cur.fetchone()["position_id"], new_q, new_entry, new_lev, pos.mmr)
+
+        status = "FILLED" if size >= abs(intent.delta_quantity) - 1e-12 else "PARTIAL"
+        return (Fill(sym, intent.delta_quantity, dq, px, plan.fee, plan.realized, new_q, status, partial_reason),
+                plan.new_collateral)
+
+    def _plan(self, account: Mapping[str, Any], book: dict[str, _Pos], sym: str, dq: float, px: float,
+              collateral: float, leverage: float) -> _Plan:
+        """Netting de una ejecución de ``dq`` a ``px`` y sus controles pre-trade, sin escribir nada."""
+        cfg = self.config
         pos = book.get(sym) or _Pos(None, 0.0, 0.0, leverage, cfg.maintenance_margin_rates.get(sym, 0.02))
         q0, new_q = pos.quantity, pos.quantity + dq
         flat_after = abs(new_q) < 1e-12
@@ -242,8 +313,10 @@ class OrderGateway:
             new_entry, new_lev = pos.entry, pos.leverage            # reducción
         fee = abs(dq) * px * cfg.taker_fee_bps / 1e4
         new_collateral = collateral + realized - fee
+        plan = lambda violation: _Plan(pos, new_q, new_entry, new_lev, flat_after, same_side,  # noqa: E731
+                                       realized, fee, new_collateral, violation)
         if new_collateral < 0:
-            return reject("colateral negativo tras la operación (cuenta insolvente)")
+            return plan("colateral negativo tras la operación (cuenta insolvente)")
 
         # Controles post-trade (solo si la orden aumenta exposición): margen inicial y límites de la cuenta
         if abs(new_q) > abs(q0) + 1e-12:
@@ -257,36 +330,11 @@ class OrderGateway:
                 im += abs(q_) * m_ / lev_
                 gross += abs(q_) * m_
             if im > equity:
-                return reject(f"margen inicial insuficiente (IM {im:,.2f} > equity {equity:,.2f})")
+                return plan(f"margen inicial insuficiente (IM {im:,.2f} > equity {equity:,.2f})")
             breach = RiskLimits.from_row(account).breach(gross, equity)
             if breach is not None:
-                return reject(str(breach))
-
-        snap = self.store.get(sym)
-        mark = snap.mark_price if snap is not None and snap.mark_price else px
-        if flat_after:                                            # cierre total
-            self._close(cur, pos, mark)
-            book.pop(sym, None)
-        elif same_side:                                           # aumento o reducción
-            cur.execute(
-                """UPDATE open_positions SET quantity = %s, entry_price = %s, last_mark_price = %s
-                    WHERE position_id = %s""",
-                (_d(new_q), _d(new_entry), _d(mark), pos.position_id),
-            )
-            book[sym] = _Pos(pos.position_id, new_q, new_entry, new_lev, pos.mmr)
-        else:                                                     # apertura o giro
-            if q0 != 0:
-                self._close(cur, pos, mark)
-            cur.execute(
-                """INSERT INTO open_positions (user_id, symbol, quantity, entry_price, leverage,
-                                               maintenance_margin_rate, last_mark_price)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING position_id""",
-                (user_id, sym, _d(new_q), _d(new_entry), _d(new_lev), _d(pos.mmr), _d(mark)),
-            )
-            book[sym] = _Pos(cur.fetchone()["position_id"], new_q, new_entry, new_lev, pos.mmr)
-
-        status = "FILLED" if size >= abs(intent.delta_quantity) - 1e-12 else "PARTIAL"
-        return Fill(sym, intent.delta_quantity, dq, px, fee, realized, new_q, status, partial_reason), new_collateral
+                return plan(str(breach))
+        return plan(None)
 
     @staticmethod
     def _close(cur: Any, pos: _Pos, mark: float) -> None:
@@ -296,11 +344,14 @@ class OrderGateway:
             (_d(mark), pos.position_id),
         )
 
-    def _route_live(self, account: Mapping[str, Any], intent: OrderIntent, dq: float, ref_px: float) -> float | None:
+    def _route_live(self, account: Mapping[str, Any], intent: OrderIntent, dq: float, ref_px: float,
+                    cloid: str, routed: dict[str, float | None]) -> float | None:
         from exchange_connector.hyperliquid_client import OrderStatus, Side
 
+        if cloid in routed:                                       # reintento de la transacción: no se reenvía
+            return routed[cloid]
+        routed[cloid] = None                                      # un error deja la orden como enviada
         client = self.client_resolver(account)  # type: ignore[misc]
-        cloid = "0x" + hashlib.blake2b(f"{account['user_id']}:{uuid.uuid4()}".encode(), digest_size=16).hexdigest()
         try:
             res = client.place_market_order(intent.symbol, Side.LONG if dq > 0 else Side.SHORT, abs(dq),
                                             slippage=self.config.live_slippage, reference_price=ref_px,
@@ -310,4 +361,5 @@ class OrderGateway:
             return None
         if res.status not in (OrderStatus.FILLED,) or res.avg_fill_price is None:
             return None
-        return float(res.avg_fill_price)
+        routed[cloid] = float(res.avg_fill_price)
+        return routed[cloid]

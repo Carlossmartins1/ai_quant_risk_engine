@@ -36,3 +36,22 @@ logs/
 .idea/
 .vscode/
 *.swp
+**/graphify-out/
+
+# iCloud: archivos excluidos de la sincronización
+*.nosync
+
+# Copias en conflicto de iCloud ("archivo 2.ext")
+* 2
+* 2.*
+
+# Herramientas de IA locales: instrucciones e índices del autor, no del proyecto
+.claude/
+.codegraph/
+.gitnexus/
+CLAUDE.md
+AGENTS.md
+
+# Grabaciones de la demo: pesan demasiado para git (el .mov supera el límite de 100 MB de GitHub)
+RESULTADOS/*.mov
+RESULTADOS/*.mp4

@@ -155,6 +155,11 @@ def _env(name: str, default: str | None = None) -> str | None:
     return value if value not in (None, "") else default
 
 
+def _is_local_host(host: str) -> bool:
+    """Socket Unix, loopback o nombre de servicio de Docker (sin puntos): tráfico que no sale del host."""
+    return host.startswith("/") or host in ("localhost", "127.0.0.1", "::1") or ("." not in host and ":" not in host)
+
+
 @dataclass(frozen=True, slots=True)
 class DBConfig:
     host: str = "127.0.0.1"
@@ -177,6 +182,13 @@ class DBConfig:
             raise ValueError(f"Pool inválido: min={self.pool_min}, max={self.pool_max}")
         if self.pool_timeout_s <= 0:
             raise ValueError("pool_timeout_s debe ser > 0")
+        # 'prefer' y 'require' cifran pero no autentican al servidor: fuera de la máquina o de la red de
+        # Docker, un man-in-the-middle podría hacerse pasar por la base de datos
+        if not _is_local_host(self.host) and self.sslmode not in ("verify-full", "verify-ca"):
+            raise ValueError(
+                f"POSTGRES_HOST={self.host} es remoto: usa POSTGRES_SSLMODE=verify-full con el CA del servidor "
+                "(PGSSLROOTCERT=/ruta/al/ca.pem; en RDS, global-bundle.pem)"
+            )
 
     @classmethod
     def from_env(cls, *, load_dotenv: bool = True) -> "DBConfig":

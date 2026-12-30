@@ -215,6 +215,22 @@ def test_pre_trade_checks(env):
     assert ex.calls == []
 
 
+def test_fat_finger_cap_uses_exchange_mid_for_sells(env):
+    client, _, ex = env                                       # mid BTC 95 000 · tope 250 000 USD
+    with pytest.raises(OrderValidationError, match="fat-finger"):  # 2.65 × 93 500 < tope, pero al mid 251 750
+        client.place_market_order("BTC", Side.SHORT, "2.65", reference_price="93500")
+    with pytest.raises(OrderValidationError, match="fat-finger"):  # limit por debajo del mercado: se ejecuta al bid
+        client.place_limit_order("BTC", Side.SHORT, "2.65", "93500")
+    with pytest.raises(OrderValidationError, match="se desvía"):   # referencia desfasada > 2 % del mid
+        client.place_market_order("BTC", Side.SHORT, "0.01", reference_price="90000")
+    assert ex.calls == []
+    ex.responses = [ok({"filled": {"totalSz": "0.01", "avgPx": "89000.0", "oid": 9}})]
+    r = client.place_market_order("BTC", Side.SHORT, "0.01", reference_price="89000", reduce_only=True)
+    assert r.status is OrderStatus.FILLED                     # cierres y liquidaciones no se bloquean por el mark
+    with pytest.raises(ConfigurationError):
+        HyperliquidConfig(secret_key=KEY, max_reference_deviation=0.5)
+
+
 # ------------------------------------------------- idempotencia / resiliencia
 def test_ambiguous_timeout_reconciled_without_resend(env):
     client, info, ex = env

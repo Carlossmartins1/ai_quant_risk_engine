@@ -426,6 +426,7 @@ class HyperliquidConfig:
     default_slippage: float = 0.01                 # 1% (el SDK usa 5%: demasiado laxo para un motor de riesgo)
     min_order_notional_usd: Decimal = Decimal("10")      # mínimo del exchange
     max_order_notional_usd: Decimal = Decimal("250000")  # guardarraíl fat-finger
+    max_reference_deviation: float = 0.02          # desvío máximo del reference_price frente al mid del exchange
     allowed_coins: tuple[str, ...] | None = ("BTC", "ETH")
     rate_limit_per_min: int = 600                  # límite REST de HL: 1200 de peso/min por IP
 
@@ -448,6 +449,8 @@ class HyperliquidConfig:
             raise ConfigurationError("default_slippage debe estar en (0, 0.2)")
         if self.min_order_notional_usd >= self.max_order_notional_usd:
             raise ConfigurationError("min_order_notional_usd debe ser < max_order_notional_usd")
+        if not 0 < self.max_reference_deviation < 0.2:
+            raise ConfigurationError("max_reference_deviation debe estar en (0, 0.2)")
         if self.allowed_coins is not None:
             object.__setattr__(self, "allowed_coins", tuple(c.upper() for c in self.allowed_coins))
 
@@ -476,6 +479,9 @@ class HyperliquidConfig:
             default_slippage=float(_env("HL_DEFAULT_SLIPPAGE") or defaults["default_slippage"].default),
             max_order_notional_usd=Decimal(
                 _env("HL_MAX_ORDER_NOTIONAL_USD") or defaults["max_order_notional_usd"].default
+            ),
+            max_reference_deviation=float(
+                _env("HL_MAX_REFERENCE_DEVIATION") or defaults["max_reference_deviation"].default
             ),
             allowed_coins=tuple(c.strip() for c in coins.split(",")) if coins else ("BTC", "ETH"),
             rate_limit_per_min=int(_env("HL_RATE_LIMIT_PER_MIN") or defaults["rate_limit_per_min"].default),
@@ -693,7 +699,9 @@ class HyperliquidClient:
         side = Side(side)
         sz = round_size(_dec0(size), asset.sz_decimals)
         px = round_price(_dec0(price), asset.sz_decimals, rounding=ROUND_DOWN if side.is_buy else ROUND_UP)
-        self._validate_order(asset, sz, px, reduce_only)
+        # Una venta por debajo del mercado se ejecuta al bid: el nocional real se mide con el mid del exchange
+        notional_px = px if side.is_buy or reduce_only else max(px, self.get_mid_price(asset.name))
+        self._validate_order(asset, sz, notional_px, reduce_only)
         return self._submit(asset, side, OrderKind.LIMIT, sz, px, tif, reduce_only, cloid)
 
     def place_market_order(
@@ -710,23 +718,32 @@ class HyperliquidClient:
         """
         Orden "market" = limit IOC agresiva con slippage acotado (así funciona en Hyperliquid).
 
-        ``reference_price``: pásale el mid/mark del ``MarketDataStore`` del WebSocket para
-        ahorrar una llamada REST; si se omite se consulta ``allMids``. El precio límite
-        resultante nunca excede ``reference * (1 ± slippage)``.
+        ``reference_price``: el mid/mark del ``MarketDataStore`` del WebSocket; si se omite se usa
+        el mid de ``allMids``. El precio límite resultante nunca excede ``reference * (1 ± slippage)``.
+        Salvo en reduce-only, el ``reference_price`` se contrasta con ``allMids`` (como mucho
+        ``max_reference_deviation`` de desvío) y el tope fat-finger se mide con el peor precio de
+        ejecución: el límite IOC en compras y el mayor de referencia y mid en ventas.
         """
         asset = self.asset(coin)
         side = Side(side)
         slip = Decimal(str(slippage if slippage is not None else self._cfg.default_slippage))
         if not Decimal(0) < slip < Decimal("0.2"):
             raise OrderValidationError(f"Slippage fuera de rango (0, 20%): {slip}")
-        ref = _dec(reference_price) if reference_price is not None else self.get_mid_price(asset.name)
+        # reduce-only (cierres y liquidaciones) no abre exposición: no se bloquea por un mark desfasado
+        mid = None if reduce_only and reference_price is not None else self.get_mid_price(asset.name)
+        ref = _dec(reference_price) if reference_price is not None else mid
         if ref is None or ref <= 0:
             raise OrderValidationError(f"Precio de referencia inválido: {ref}")
+        if mid is not None and abs(ref / mid - 1) > Decimal(str(self._cfg.max_reference_deviation)):
+            raise OrderValidationError(
+                f"Precio de referencia {ref} se desvía más de {self._cfg.max_reference_deviation:.1%} del mid {mid}"
+            )
 
         worst = ref * (1 + slip) if side.is_buy else ref * (1 - slip)
         px = round_price(worst, asset.sz_decimals, rounding=ROUND_DOWN if side.is_buy else ROUND_UP)
         sz = round_size(_dec0(size), asset.sz_decimals)
-        self._validate_order(asset, sz, ref, reduce_only)
+        notional_px = ref if reduce_only else (px if side.is_buy else max(ref, mid))
+        self._validate_order(asset, sz, notional_px, reduce_only)
         return self._submit(asset, side, OrderKind.MARKET, sz, px, TimeInForce.IOC, reduce_only, cloid)
 
     def close_position(

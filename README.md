@@ -4,7 +4,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-336791?logo=postgresql&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-138%20passing-0ca30c)
+![Tests](https://img.shields.io/badge/tests-155%20passing-0ca30c)
 ![Docker](https://img.shields.io/badge/deploy-Docker%20%C2%B7%20AWS%20EC2-2496ed?logo=docker&logoColor=white)
 
 ![Dashboard demo](RESULTADOS/demo_dashboard.gif)
@@ -21,7 +21,7 @@
 | **What it does** | Computes cross-margin for every account in a single NumPy pass, liquidates each account in **one ACID transaction**, collects fees or absorbs deficits in an **Insurance Fund backed by an immutable ledger** and, if the fund goes negative, runs a **pro-rata ADL** against winning positions. |
 | **How it is tested** | Three agents (LLM with structured output, or a deterministic policy) trade against a **shadow market** that mirrors Hyperliquid's L2 book. A Monte Carlo **Black Swan** (jump diffusion + Hawkes intensity + liquidity collapse) triggers the cascade. |
 | **What you see** | A real-time risk terminal built with Plotly Dash: Insurance Fund, fund/Open Interest coverage, 99% VaR/ES, per-account health ratio, liquidations with slippage and the ADL history. |
-| **Engineering quality** | 138 tests (unit + integration against a real PostgreSQL + the Dash app), checksummed migrations, append-only audit trail exported to S3, EC2 deployment with no inbound ports. |
+| **Engineering quality** | 155 tests (unit + integration against a real PostgreSQL + the Dash app), checksummed migrations, append-only audit trail exported to S3, EC2 deployment with no inbound ports. |
 
 ---
 
@@ -224,7 +224,7 @@ Production on AWS (EC2 with no inbound ports, SSM access, secrets in Parameter S
 
 ```bash
 pip install -r requirements-dev.txt
-TEST_POSTGRES_HOST=127.0.0.1 TEST_POSTGRES_PASSWORD=… pytest      # 138 tests; integration tests are skipped without PostgreSQL
+TEST_POSTGRES_HOST=127.0.0.1 TEST_POSTGRES_PASSWORD=… pytest      # 155 tests; integration tests are skipped without PostgreSQL
 ```
 
 They cover the maths (margin, VaR/ES, GARCH, Monte Carlo, ADL), real concurrency against PostgreSQL (locks, `SKIP LOCKED`, exactly-once command queue, append-only triggers), the end-to-end simulation and the Dash app.
@@ -249,8 +249,17 @@ They cover the maths (margin, VaR/ES, GARCH, Monte Carlo, ADL), real concurrency
 ## Security
 
 - No secrets in the repository or its history: `.env`, `Claves.txt`, `*.pem`, `*.key` and `credentials*.json` are git-ignored; Docker images also exclude screenshots and videos (`.dockerignore`).
-- The entrypoint rejects template secrets (`change_me`, `<SSM:…>`) and requires an operator password for the dashboard in production (constant-time comparison).
+- The entrypoint and the dashboard reject template secrets (`change_me`, `<SSM:…>`); the dashboard requires an operator password in production, checks it only when a command is sent (constant-time comparison, no per-keystroke oracle) and locks a client out for 5 minutes after 5 wrong attempts.
+- The dashboard only answers requests whose `Host` header is in `DASHBOARD_ALLOWED_HOSTS` (localhost by default), so a DNS-rebinding page cannot reach it.
+- In live mode the gateway runs the margin, leverage, notional and solvency checks **before** an order reaches the exchange, and a retried transaction reuses the order's `cloid` result instead of sending it again. The fat-finger cap is measured at the worst execution price (the exchange mid for sells) and a stale reference price is rejected.
+- A remote PostgreSQL host is refused unless `POSTGRES_SSLMODE` is `verify-full` (or `verify-ca`).
 - Mainnet is blocked by default; the private key never appears in `repr` or logs; the stress generator is barred in code from any external order routing.
 - PostgreSQL listens on loopback only; the dashboard sits behind an SSM port-forward.
+
+**Known limitations (deployment hardening, next steps).** These need a second defect to be exploited, and are documented rather than fixed:
+
+- All containers share one `env_file`, so the dashboard, log-shipper and postgres containers also receive the exchange signing key and API secrets. Next step: one env file per service with only what it needs.
+- Every service connects to PostgreSQL as the bootstrap superuser. Next step: one least-privilege role per service (the dashboard only needs `SELECT` and the command queue).
+- The instance role can overwrite archived audit exports and the export watermark in S3. Next step: S3 Object Lock or a write-once prefix, and a separate role for the watermark.
 
 <sub>Personal project by Carlos Martín López. A risk-research simulation: the "manipulator" agent is a synthetic stress generator trading against a shadow book, never against a real market.</sub>

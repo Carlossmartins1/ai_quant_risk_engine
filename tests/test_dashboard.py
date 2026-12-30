@@ -366,8 +366,61 @@ def test_dash_controls_require_operator_password(app_env, monkeypatch):
     toast = _fire(client, "confirm-black-swan", "wrong")                          # validado en el servidor
     assert toast["icon"] == "danger" and "incorrecta" in toast["children"] and _commands(app_env) == []
     assert not controls_view(repo, "s3cret").reset_disabled
+    wrong, right = controls_view(repo, "wrong"), controls_view(repo, "s3cret")    # sin oráculo por pulsación
+    assert (wrong.reset_disabled, wrong.auth_hint) == (right.reset_disabled, right.auth_hint)
     _fire(client, "confirm-black-swan", "s3cret")
     assert _commands(app_env) == [("TRIGGER_BLACK_SWAN", "operator")]
+
+
+def test_dash_locks_out_after_repeated_wrong_passwords(app_env, monkeypatch):
+    from dashboard.app import create_app
+
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "s3cret")
+    client = create_app(DashboardRepository(app_env)).server.test_client()
+    for _ in range(5):
+        assert "incorrecta" in _fire(client, "confirm-reset", "wrong")["children"]
+    toast = _fire(client, "confirm-reset", "s3cret")                              # bloqueado: ni la buena vale
+    assert "Demasiados intentos" in toast["children"] and _commands(app_env) == []
+
+
+def test_attempt_limiter_window_and_lockout():
+    from dashboard.app import AttemptLimiter
+
+    now = [0.0]
+    lim = AttemptLimiter(max_failures=3, window_s=60, lockout_s=120, clock=lambda: now[0])
+    lim.failure("a")
+    lim.failure("a")
+    now[0] = 61
+    lim.failure("a")                                                              # los dos primeros caducaron
+    assert not lim.locked("a")
+    lim.failure("a")
+    lim.failure("a")
+    assert lim.locked("a") and not lim.locked("b")
+    now[0] += 121
+    assert not lim.locked("a")
+
+
+def test_dash_rejects_placeholder_password(app_env, monkeypatch):
+    from dashboard.app import controls_view, create_app
+
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "change_me")                   # valor de .env.example
+    repo = DashboardRepository(app_env)
+    client = create_app(repo).server.test_client()
+    v = controls_view(repo, "change_me")
+    assert v.reset_disabled and "valor de ejemplo" in v.auth_hint
+    assert _fire(client, "confirm-black-swan", "change_me")["icon"] == "danger" and _commands(app_env) == []
+
+
+def test_dash_rejects_foreign_host_header(app_env, monkeypatch):
+    from dashboard.app import create_app
+
+    client = create_app(DashboardRepository(app_env)).server.test_client()
+    assert client.get("/healthz").status_code == 200                              # Host: localhost
+    assert client.get("/healthz", headers={"Host": "127.0.0.1:8501"}).status_code == 200
+    assert client.get("/healthz", headers={"Host": "attacker.example:8501"}).status_code == 400  # DNS rebinding
+    monkeypatch.setenv("DASHBOARD_ALLOWED_HOSTS", "risk.internal")
+    client = create_app(DashboardRepository(app_env)).server.test_client()
+    assert client.get("/healthz", headers={"Host": "risk.internal"}).status_code == 200
 
 
 def test_dash_tabs_and_adl_events(app_env):
